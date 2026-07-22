@@ -14,7 +14,7 @@ def download(youtube_link):
     print("acodec:", info.acodec)
     print("url:", info.url)
 
-    return f'<video controls src="{info.url}"></video>'
+    return f'<video controls src="{info.url}"></video>\n<a href="{info.url}" download>Download</a>'
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     app.run(host="0.0.0.0", port=port)
