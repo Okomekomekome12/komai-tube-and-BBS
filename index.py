@@ -1,9 +1,11 @@
-from flask import Flask
+from flask import Flask , render_template
 from yt_stream import *
 import os
 
 app = Flask(__name__)
-
+@app.route("/")
+def index():
+    return render_template("index.html")
 @app.route("/download/<youtube_link>")
 def download(youtube_link):
     movie_link = "https://www.youtube.com/watch?v=" + youtube_link
