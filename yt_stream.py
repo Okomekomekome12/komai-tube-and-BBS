@@ -1,58 +1,39 @@
 """
-yt_stream.py
-YouTubeの動画・音声ストリームリンクを取得するユーティリティ
+yt_stream.py (Invidious版)
+Invidious APIを使ってYouTubeのストリームリンクを取得する
 
 使い方:
     python yt_stream.py <YouTube URL> [オプション]
-
-オプション:
-    --quality best|worst|<height>  映像品質 (デフォルト: best)
-    --audio-only                   音声ストリームのみ取得
-    --hls                          HLS (m3u8) ストリームURLを取得
-    --list                         利用可能な全フォーマットを一覧表示
-    --json                         結果をJSON形式で出力
-
-cookie認証:
-    環境変数 YTDLP_COOKIES_FILE にcookies.txtのパスを設定するか、
-    プロジェクト直下に cookies.txt を置いてください。
 """
 
 import os
-import yt_dlp
+import requests
 import json
 import argparse
 import sys
+import re
 from dataclasses import dataclass, asdict
 from typing import Optional
 
 
-# ─── cookie設定 ────────────────────────────────────────────────────────────────
-# 環境変数があればそれを優先、なければ直下の cookies.txt を見る
-COOKIE_FILE = os.environ.get("YTDLP_COOKIES_FILE", "cookies.txt")
-
-
-def _base_opts() -> dict:
-    """全関数共通のydl_opts。cookieファイルが存在する場合のみ追加する"""
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-    }
-    if os.path.exists(COOKIE_FILE):
-        opts["cookiefile"] = COOKIE_FILE
-    return opts
+# 稼働中のInvidiousインスタンス（1つ目がダメなら順に試す）
+# https://api.invidious.io/ で最新の稼働状況を確認できる
+INVIDIOUS_INSTANCES = [
+    "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+    "https://invidious.jing.rocks",
+    "https://invidious.privacyredirect.com",
+]
 
 
 @dataclass
 class StreamInfo:
-    """取得したストリーム情報"""
     title: str
-    url: str                     # 動画 or 映像ストリームURL
-    audio_url: Optional[str]     # 音声ストリームURL（分離している場合）
+    url: str
+    audio_url: Optional[str]
     format_id: str
     ext: str
-    protocol: Optional[str]      # https / m3u8_native / m3u8 など
+    protocol: Optional[str]
     resolution: Optional[str]
     fps: Optional[float]
     vcodec: Optional[str]
@@ -61,142 +42,109 @@ class StreamInfo:
     is_merged: bool
 
 
-def _build_stream_info(info: dict, audio_url: Optional[str] = None, is_merged: bool = True) -> StreamInfo:
+def _extract_video_id(url: str) -> str:
+    """URLから動画IDを抜き出す。すでにIDだけの場合はそのまま返す"""
+    patterns = [
+        r"(?:v=)([\w-]{11})",
+        r"youtu\.be/([\w-]{11})",
+        r"shorts/([\w-]{11})",
+        r"embed/([\w-]{11})",
+    ]
+    for p in patterns:
+        m = re.search(p, url)
+        if m:
+            return m.group(1)
+    if re.fullmatch(r"[\w-]{11}", url):
+        return url
+    raise ValueError(f"動画IDを取得できませんでした: {url}")
+
+
+def _fetch_video_data(video_id: str) -> dict:
+    """稼働しているInvidiousインスタンスから動画情報を取得する"""
+    last_error = None
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            res = requests.get(f"{base}/api/v1/videos/{video_id}", timeout=8)
+            if res.status_code == 200:
+                return res.json()
+            last_error = f"{base} -> HTTP {res.status_code}"
+        except requests.RequestException as e:
+            last_error = f"{base} -> {e}"
+    raise ValueError(f"どのInvidiousインスタンスからも取得できませんでした。最後のエラー: {last_error}")
+
+
+def get_stream_links(url: str, quality: str = "best", audio_only: bool = False) -> StreamInfo:
+    """
+    映像+音声が結合されたフォーマット(formatStreams)を返す。
+    Invidiousの formatStreams は itag 18/22 など、mp4の結合済みストリームのみ。
+    """
+    video_id = _extract_video_id(url)
+    data = _fetch_video_data(video_id)
+
+    streams = data.get("formatStreams", [])  # 結合済み(映像+音声)のみ
+    if not streams:
+        raise ValueError("結合ストリームが見つかりませんでした。")
+
+    if audio_only:
+        # adaptiveFormats から音声のみのものを探す
+        audio_streams = [
+            s for s in data.get("adaptiveFormats", [])
+            if s.get("type", "").startswith("audio")
+        ]
+        if not audio_streams:
+            raise ValueError("音声ストリームが見つかりませんでした。")
+        chosen = audio_streams[0]
+    elif quality == "best":
+        chosen = streams[-1]  # formatStreamsは低画質→高画質の順のことが多い
+    elif quality == "worst":
+        chosen = streams[0]
+    else:
+        # 指定解像度に一番近いものを探す
+        target = int(quality)
+        chosen = min(
+            streams,
+            key=lambda s: abs(int(s.get("resolution", "0p").rstrip("p") or 0) - target)
+        )
+
     return StreamInfo(
-        title=info.get("title", "Unknown"),
-        url=info["url"],
-        audio_url=audio_url,
-        format_id=info.get("format_id", ""),
-        ext=info.get("ext", ""),
-        protocol=info.get("protocol"),
-        resolution=info.get("resolution"),
-        fps=info.get("fps"),
-        vcodec=info.get("vcodec"),
-        acodec=info.get("acodec"),
-        filesize=info.get("filesize") or info.get("filesize_approx"),
-        is_merged=is_merged,
+        title=data.get("title", "Unknown"),
+        url=chosen["url"],
+        audio_url=None,  # formatStreamsは結合済みなので分離音声は無し
+        format_id=str(chosen.get("itag", "")),
+        ext=chosen.get("container", "mp4"),
+        protocol="https",
+        resolution=chosen.get("resolution"),
+        fps=chosen.get("fps"),
+        vcodec=chosen.get("encoding"),
+        acodec="aac" if not audio_only else chosen.get("encoding"),
+        filesize=chosen.get("clen") and int(chosen["clen"]),
+        is_merged=not audio_only,
     )
 
 
-def get_stream_links(
-    url: str,
-    quality: str = "best",
-    audio_only: bool = False,
-) -> StreamInfo:
-    """
-    YouTube動画の統合ストリーム（映像+音声が1URL）を返す。
-    ※ YouTubeは480p以下にのみ統合ストリームを提供している場合が多い（itag 18番など）。
-    """
-    if audio_only:
-        fmt = "bestaudio/best"
-    elif quality == "best":
-        fmt = "18/best[vcodec!=none][acodec!=none]"
-    elif quality == "worst":
-        fmt = "worst[vcodec!=none][acodec!=none]"
-    else:
-        fmt = f"best[vcodec!=none][acodec!=none][height<={quality}]"
-
-    ydl_opts = {**_base_opts(), "format": fmt}
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-
-    if not info.get("url"):
-        raise ValueError(
-            "統合ストリームが見つかりませんでした。\n"
-            "--list で利用可能なフォーマットを確認してください。"
-        )
-
-    return _build_stream_info(info)
-
-
-def get_hls_url(url: str, quality: str = "best") -> StreamInfo:
-    """
-    HLS (m3u8) ストリームのURLを取得する。
-    manifest.googlevideo.com 形式のURLが返る。
-
-    注意:
-      - YouTubeの多くの通常動画にはHLSが存在しない（ライブ配信には存在する）。
-        存在しない場合は ValueError を送出する。
-      - 有効期限が短いため、取得後すぐに使用すること。
-      - ffmpeg で保存する場合: ffmpeg -i "<m3u8_url>" -c copy output.mp4
-    """
-    ydl_opts_check = _base_opts()
-    with yt_dlp.YoutubeDL(ydl_opts_check) as ydl:
-        info_all = ydl.extract_info(url, download=False)
-
-    hls_formats = [
-        f for f in info_all.get("formats", [])
-        if f.get("protocol") in ("m3u8_native", "m3u8")
-    ]
-
-    if not hls_formats:
-        available = sorted({f.get("protocol", "unknown") for f in info_all.get("formats", [])})
-        raise ValueError(
-            f"この動画にはHLS (m3u8) フォーマットが存在しません。\n"
-            f"利用可能なプロトコル: {available}\n"
-            f"ヒント: HLSはライブ配信やプレミア公開中の動画に存在することが多いです。\n"
-            f"通常の動画には get_stream_links() を使用してください。"
-        )
-
-    if quality == "best":
-        fmt = (
-            "best[protocol=m3u8_native][vcodec!=none][acodec!=none]"
-            "/best[protocol=m3u8][vcodec!=none][acodec!=none]"
-            "/best[protocol=m3u8_native]"
-            "/best[protocol=m3u8]"
-        )
-    elif quality == "worst":
-        fmt = (
-            "worst[protocol=m3u8_native][vcodec!=none][acodec!=none]"
-            "/worst[protocol=m3u8][vcodec!=none][acodec!=none]"
-            "/worst[protocol=m3u8_native]"
-            "/worst[protocol=m3u8]"
-        )
-    else:
-        fmt = (
-            f"best[protocol=m3u8_native][height<={quality}][vcodec!=none][acodec!=none]"
-            f"/best[protocol=m3u8][height<={quality}][vcodec!=none][acodec!=none]"
-            f"/best[protocol=m3u8_native][height<={quality}]"
-            f"/best[protocol=m3u8][height<={quality}]"
-        )
-
-    ydl_opts = {**_base_opts(), "format": fmt}
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-
-    if not info.get("url"):
-        raise ValueError("HLS URLの取得に失敗しました。")
-
-    return _build_stream_info(info)
-
-
 def list_formats(url: str) -> list[dict]:
-    """利用可能な全フォーマットをリストで返す"""
-    ydl_opts = _base_opts()
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    video_id = _extract_video_id(url)
+    data = _fetch_video_data(video_id)
 
     formats = []
-    for f in info.get("formats", []):
+    for s in data.get("formatStreams", []) + data.get("adaptiveFormats", []):
         formats.append({
-            "format_id": f.get("format_id"),
-            "ext":       f.get("ext"),
-            "protocol":  f.get("protocol"),
-            "resolution": f.get("resolution", "audio only"),
-            "fps":       f.get("fps"),
-            "vcodec":    f.get("vcodec"),
-            "acodec":    f.get("acodec"),
-            "filesize":  f.get("filesize") or f.get("filesize_approx"),
-            "url":       f.get("url"),
+            "format_id": s.get("itag"),
+            "ext": s.get("container"),
+            "protocol": "https",
+            "resolution": s.get("resolution", "audio only"),
+            "fps": s.get("fps"),
+            "vcodec": s.get("encoding"),
+            "acodec": s.get("type", ""),
+            "filesize": s.get("clen") and int(s["clen"]),
+            "url": s.get("url"),
         })
     return formats
 
 
 # ─── CLI ───────────────────────────────────────────────────────────────────────
 
-def _fmt_size(n: Optional[int]) -> str:
+def _fmt_size(n):
     if not n:
         return "不明"
     for unit in ("B", "KB", "MB", "GB"):
@@ -207,59 +155,30 @@ def _fmt_size(n: Optional[int]) -> str:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="YouTube ストリームリンク取得ツール")
+    parser = argparse.ArgumentParser(description="YouTube ストリームリンク取得ツール (Invidious版)")
     parser.add_argument("url", help="YouTube動画のURL")
-    parser.add_argument("--quality", default="best",
-                        help="映像品質: best / worst / 高さpx (例: 720)")
-    parser.add_argument("--audio-only", action="store_true",
-                        help="音声ストリームのみ取得")
-    parser.add_argument("--hls", action="store_true",
-                        help="HLS (m3u8) ストリームURLを取得 (主にライブ配信向け)")
-    parser.add_argument("--list", action="store_true",
-                        help="利用可能な全フォーマットを一覧表示")
-    parser.add_argument("--json", action="store_true",
-                        help="JSON形式で出力")
+    parser.add_argument("--quality", default="best")
+    parser.add_argument("--audio-only", action="store_true")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
     try:
         if args.list:
             formats = list_formats(args.url)
-            if args.json:
-                print(json.dumps(formats, ensure_ascii=False, indent=2))
-            else:
-                print(f"{'ID':<12} {'拡張子':<6} {'プロトコル':<20} {'解像度':<14} {'FPS':<6} {'映像codec':<14} {'音声codec':<12} {'サイズ'}")
-                print("-" * 105)
-                for f in formats:
-                    print(
-                        f"{f['format_id']:<12} {f['ext']:<6} "
-                        f"{str(f['protocol'] or ''):<20} "
-                        f"{str(f['resolution']):<14} {str(f['fps'] or ''):<6} "
-                        f"{str(f['vcodec'] or ''):<14} {str(f['acodec'] or ''):<12} "
-                        f"{_fmt_size(f['filesize'])}"
-                    )
+            print(json.dumps(formats, ensure_ascii=False, indent=2) if args.json else formats)
             return
 
-        if args.hls:
-            info = get_hls_url(args.url, quality=args.quality)
-        else:
-            info = get_stream_links(args.url, quality=args.quality, audio_only=args.audio_only)
-
+        info = get_stream_links(args.url, quality=args.quality, audio_only=args.audio_only)
         if args.json:
             print(json.dumps(asdict(info), ensure_ascii=False, indent=2))
         else:
-            print(f"\n🎬 タイトル  : {info.title}")
-            print(f"   フォーマット: {info.format_id} ({info.ext})")
-            print(f"   プロトコル  : {info.protocol or 'N/A'}")
-            print(f"   解像度    : {info.resolution or 'N/A'}  FPS: {info.fps or 'N/A'}")
-            print(f"   映像codec : {info.vcodec or 'N/A'}")
-            print(f"   音声codec : {info.acodec or 'N/A'}")
-            print(f"   サイズ    : {_fmt_size(info.filesize)}")
-            print(f"\n📺 URL:\n  {info.url}")
-            if info.audio_url:
-                print(f"\n🎵 音声URL（分離）:\n  {info.audio_url}")
-            print()
+            print(f"\n🎬 {info.title}")
+            print(f"   format_id: {info.format_id} ({info.ext})")
+            print(f"   resolution: {info.resolution}")
+            print(f"\n📺 URL:\n  {info.url}\n")
 
-    except (yt_dlp.utils.DownloadError, ValueError) as e:
+    except ValueError as e:
         print(f"エラー: {e}", file=sys.stderr)
         sys.exit(1)
 
