@@ -11,14 +11,37 @@ YouTubeの動画・音声ストリームリンクを取得するユーティリ�
     --hls                          HLS (m3u8) ストリームURLを取得
     --list                         利用可能な全フォーマットを一覧表示
     --json                         結果をJSON形式で出力
+
+cookie認証:
+    環境変数 YTDLP_COOKIES_FILE にcookies.txtのパスを設定するか、
+    プロジェクト直下に cookies.txt を置いてください。
 """
 
+import os
 import yt_dlp
 import json
 import argparse
 import sys
 from dataclasses import dataclass, asdict
 from typing import Optional
+
+
+# ─── cookie設定 ────────────────────────────────────────────────────────────────
+# 環境変数があればそれを優先、なければ直下の cookies.txt を見る
+COOKIE_FILE = os.environ.get("YTDLP_COOKIES_FILE", "cookies.txt")
+
+
+def _base_opts() -> dict:
+    """全関数共通のydl_opts。cookieファイルが存在する場合のみ追加する"""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    if os.path.exists(COOKIE_FILE):
+        opts["cookiefile"] = COOKIE_FILE
+    return opts
 
 
 @dataclass
@@ -62,24 +85,18 @@ def get_stream_links(
 ) -> StreamInfo:
     """
     YouTube動画の統合ストリーム（映像+音声が1URL）を返す。
-    ※ YouTubeは480p以下にのみ統合ストリームを提供している場合が多い。
+    ※ YouTubeは480p以下にのみ統合ストリームを提供している場合が多い（itag 18番など）。
     """
     if audio_only:
         fmt = "bestaudio/best"
     elif quality == "best":
-        fmt = "best[vcodec!=none][acodec!=none]"
+        fmt = "18/best[vcodec!=none][acodec!=none]"
     elif quality == "worst":
         fmt = "worst[vcodec!=none][acodec!=none]"
     else:
         fmt = f"best[vcodec!=none][acodec!=none][height<={quality}]"
 
-    ydl_opts = {
-        "format": fmt,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-    }
+    ydl_opts = {**_base_opts(), "format": fmt}
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -104,8 +121,7 @@ def get_hls_url(url: str, quality: str = "best") -> StreamInfo:
       - 有効期限が短いため、取得後すぐに使用すること。
       - ffmpeg で保存する場合: ffmpeg -i "<m3u8_url>" -c copy output.mp4
     """
-    # まず全フォーマットを取得してHLSの有無を確認
-    ydl_opts_check = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+    ydl_opts_check = _base_opts()
     with yt_dlp.YoutubeDL(ydl_opts_check) as ydl:
         info_all = ydl.extract_info(url, download=False)
 
@@ -123,7 +139,6 @@ def get_hls_url(url: str, quality: str = "best") -> StreamInfo:
             f"通常の動画には get_stream_links() を使用してください。"
         )
 
-    # HLS が存在する場合のみ品質フィルタで再取得
     if quality == "best":
         fmt = (
             "best[protocol=m3u8_native][vcodec!=none][acodec!=none]"
@@ -146,13 +161,7 @@ def get_hls_url(url: str, quality: str = "best") -> StreamInfo:
             f"/best[protocol=m3u8][height<={quality}]"
         )
 
-    ydl_opts = {
-        "format": fmt,
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-    }
+    ydl_opts = {**_base_opts(), "format": fmt}
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -165,7 +174,7 @@ def get_hls_url(url: str, quality: str = "best") -> StreamInfo:
 
 def list_formats(url: str) -> list[dict]:
     """利用可能な全フォーマットをリストで返す"""
-    ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True}
+    ydl_opts = _base_opts()
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
 
