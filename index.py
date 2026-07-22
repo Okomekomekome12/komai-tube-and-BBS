@@ -1,5 +1,6 @@
 from flask import Flask
 from yt_stream import *
+import os
 
 app = Flask(__name__)
 
@@ -15,4 +16,5 @@ def download(youtube_link):
 
     return f'<video controls src="{info.url}"></video>'
 if __name__ == "__main__":
-    app.run()
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)
