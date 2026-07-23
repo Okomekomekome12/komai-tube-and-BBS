@@ -12,8 +12,7 @@ def download(youtube_link):
     info = get_stream_links(movie_link)
     
     print("format_id:", info.format_id)
-    print("vcodec:", info.vcodec)
-    print("acodec:", info.acodec)
+
     print("url:", info.url)
 
     return f'<video controls src="{info.url}"></video>\n<a href="{info.url}" download>Download</a>'
